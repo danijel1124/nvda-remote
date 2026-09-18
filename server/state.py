@@ -241,7 +241,44 @@ class Channel(object):
 		self.update_control_free_loop()
 
 	def ping_clients(self):
-		self.send_to_clients({'type': 'ping'})
+		# Deliberately NOT send_to_clients() - that's a no-op while
+		# self.is_authorized is False (the actual enforcement point that
+		# keeps quarantined traffic from being relayed), which would mean an
+		# unauthorized/quarantined channel never gets pinged at all. That
+		# used to be harmless (nothing depended on the pong coming back);
+		# now that drop_stale_clients force-closes anything that's gone
+		# quiet, silently never-pinging quarantined clients would get them
+		# dropped every LIVENESS_TIMEOUT seconds, forever, before an admin
+		# ever gets a chance to approve them. Iterate self.clients directly
+		# instead, same pattern send_quarantine_msg already uses for exactly
+		# this reason.
+		for client in self.clients.values():
+			client.send(type='ping')
+
+	def drop_stale_clients(self, now, timeout):
+		"""Force-closes any connection that hasn't sent anything at all -
+		not even a pong reply to our own periodic ping - in over `timeout`
+		seconds (see PING_INTERVAL/LIVENESS_TIMEOUT in server.py). Without
+		this, a peer that vanishes without a clean disconnect (network cut,
+		laptop put to sleep) stays 'online' from this server's point of view
+		- and thus from do_list_sessions/admin_list_channels's point of view
+		- until the OS TCP stack itself eventually times out the underlying
+		socket, which can take far longer than is useful.
+
+		list(...) below: aborting a connection can synchronously trigger
+		Channel.remove_connection (via connectionLost -> User.connection_lost),
+		which mutates self.clients - iterating the live OrderedDict directly
+		here would raise or skip entries."""
+		for client in list(self.clients.values()):
+			last_activity = getattr(client.protocol, 'last_activity', None)
+			if last_activity is None:
+				continue
+			if now - last_activity > timeout:
+				log.msg(
+					f"Dropping stale connection in channel {self.key} (user {client.user_id}): "
+					f"no activity for {now - last_activity:.0f}s (limit {timeout:.0f}s)"
+				)
+				client.protocol.transport.abortConnection()
 
 	def send_to_clients(self, obj, exclude=None, origin=None, only_masters=False):
 		if not self.is_authorized:

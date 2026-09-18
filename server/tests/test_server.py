@@ -777,6 +777,62 @@ class RelayServerTestCase(unittest.TestCase):
 		p, t = self.connect()
 		self.clock.advance(server_module.INITIAL_TIMEOUT)  # must not raise
 
+	# --- stale-connection liveness detection ---
+
+	def test_silent_connection_is_dropped_after_liveness_timeout(self):
+		# do_pong is a no-op - the only thing that proves a joined connection
+		# is still alive is drop_stale_clients seeing *some* line arrive
+		# (last_activity) within LIVENESS_TIMEOUT of the last check. A peer
+		# that goes fully silent (no pong, nothing) must get force-closed,
+		# not linger "online" indefinitely.
+		p, t = self.join('pcA', 'slave')
+		self.assertTrue(t.connected)
+		self.clock.advance(server_module.LIVENESS_TIMEOUT + 1)
+		self.factory.drop_stale_clients()
+		self.assertFalse(t.connected)
+
+	def test_activity_resets_the_liveness_clock(self):
+		# A connection that keeps sending things (a real pong, or any other
+		# traffic) within the window must never be dropped, no matter how
+		# long the overall connection has been open.
+		p, t = self.join('pcA', 'slave')
+		for _ in range(5):
+			self.clock.advance(server_module.LIVENESS_TIMEOUT - 1)
+			self.send(p, type='pong')
+			self.factory.drop_stale_clients()
+			self.assertTrue(t.connected)
+
+	def test_quarantined_connection_is_not_dropped_as_stale(self):
+		# ping_clients() must bypass the is_authorized gate (send_to_clients
+		# is a no-op for unauthorized channels) - otherwise a not-yet-approved
+		# machine never gets pinged, never gets a chance to pong, and would
+		# be force-dropped every LIVENESS_TIMEOUT seconds forever, breaking
+		# the "wait here until an admin approves you" quarantine flow.
+		p, t = self.join('pcA', 'slave', authorize=False)
+		_read(t)  # discard the initial quarantine 'speak'
+		for _ in range(3):
+			self.clock.advance(server_module.LIVENESS_TIMEOUT - 1)
+			self.factory.ping_connected_clients()
+			msgs = _read(t)
+			self.assertIn('ping', _types(msgs))
+			self.send(p, type='pong')
+			self.factory.drop_stale_clients()
+			self.assertTrue(t.connected)
+
+	def test_liveness_check_does_not_crash_when_channel_becomes_empty(self):
+		# Regression guard for the list(...) copy in both
+		# RemoteServerFactory.drop_stale_clients and Channel.drop_stale_clients:
+		# dropping the last stale client in a channel synchronously removes
+		# that channel from server_state.channels (via remove_connection) -
+		# iterating either collection directly instead of over a copy would
+		# raise "dictionary changed size during iteration" here.
+		p1, t1 = self.join('pcA', 'slave')
+		p2, t2 = self.join('pcB', 'slave')
+		self.clock.advance(server_module.LIVENESS_TIMEOUT + 1)
+		self.factory.drop_stale_clients()  # must not raise
+		self.assertFalse(t1.connected)
+		self.assertFalse(t2.connected)
+
 	# --- consent-gated diagnostic log retrieval (admin-initiated) ---
 
 	def _admin(self):

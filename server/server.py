@@ -36,9 +36,32 @@ log.startLogging(sys.stdout)
 # despite carrying substantial features (whitelist/quarantine, admin API,
 # controller/observer model, add-on self-update push) - 1.0.0 marks that
 # first tagged/released baseline, not a "rewrite" or a reset of history.
-SERVER_VERSION = "1.3.0"
+SERVER_VERSION = "1.4.0"
 
-PING_INTERVAL = 300
+PING_INTERVAL = 10
+# How long a joined connection may go without sending anything at all -
+# including a pong reply to our own periodic ping - before the server treats
+# it as gone and force-closes it (see Handler.last_activity, RemoteServerFactory
+# .drop_stale_clients). Before this existed there was no application-level
+# liveness check whatsoever: do_pong was a no-op, so "online" meant nothing
+# more than "Twisted hasn't called connectionLost yet" - for a peer that
+# vanishes without a clean FIN/RST (network cut, laptop put to sleep) that's
+# entirely at the mercy of the OS TCP stack's own retransmission timeout,
+# which defaults to upwards of 15 minutes and isn't configurable per-connection
+# from Twisted in a portable way.
+#
+# 60s, not 30s: the client dispatches inbound messages - including the ping
+# that triggers our pong - via wx.CallAfter onto NVDA's UI thread
+# (transport.py's parse()), not immediately on the network thread. A blocked
+# COM call into a frozen application, a long modal dialog, or anything else
+# that stalls NVDA's main thread for tens of seconds is exactly the kind of
+# hiccup that must NOT look like the machine going away - a spurious drop
+# kills an active remote-control session and re-triggers send_motd/
+# send_addon_update on reconnect, which is worse than the slow detection
+# this is meant to fix. 60s (six missed 10s pings of tolerance) still takes
+# "considered away" from ~15 minutes down to about a minute; tightening
+# further is a one-constant change once this has been watched running live.
+LIVENESS_TIMEOUT = 60
 INITIAL_TIMEOUT = 30
 GENERATED_KEY_EXPIRATION_TIME = 60*60*24
 # A held-down key produces a down+up `key` message pair per keystroke; without
@@ -114,6 +137,10 @@ class Handler(LineReceiver):
 		self.bytes_received = 0
 		self.user = User(protocol=self)
 		self.cleanup_timer = self.user.server_state.clock.callLater(INITIAL_TIMEOUT, self.cleanup)
+		# See LIVENESS_TIMEOUT - stamped on every received line too, not just
+		# here; RemoteServerFactory.drop_stale_clients compares this against
+		# the clock periodically.
+		self.last_activity = self.user.server_state.clock.seconds()
 		self.user.send_motd()
 		self.user.send_addon_update()
 
@@ -130,6 +157,7 @@ class Handler(LineReceiver):
 			self.cleanup_timer.cancel()
 
 	def lineReceived(self, line):
+		self.last_activity = self.user.server_state.clock.seconds()
 		self.bytes_received += len(line)
 		try:
 			parsed = json.loads(line)
@@ -683,6 +711,14 @@ class RemoteServerFactory(Factory):
 		for channel in self.server_state.channels.values():
 			channel.ping_clients()
 
+	def drop_stale_clients(self):
+		# list(...) - Channel.drop_stale_clients can end up removing the
+		# channel itself from server_state.channels (via remove_connection,
+		# once its last client is dropped) mid-iteration otherwise.
+		now = self.server_state.clock.seconds()
+		for channel in list(self.server_state.channels.values()):
+			channel.drop_stale_clients(now, LIVENESS_TIMEOUT)
+
 class Options(usage.Options):
 	optParameters = [
 		["certificate", "c", "cert", "SSL certificate"],
@@ -713,6 +749,8 @@ def main():
 	f = RemoteServerFactory(state)
 	l = LoopingCall(f.ping_connected_clients)
 	l.start(PING_INTERVAL)
+	stale_loop = LoopingCall(f.drop_stale_clients)
+	stale_loop.start(PING_INTERVAL)
 	# now=True so a fresh deployment (no data/server_update_check.json yet)
 	# checks once on startup rather than waiting a full tick; on a restart
 	# with a recent check already on record, is_check_due() makes this a
