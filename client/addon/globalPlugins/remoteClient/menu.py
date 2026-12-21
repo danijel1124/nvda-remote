@@ -75,6 +75,19 @@ class RemoteMenu(wx.Menu):
 		gui.mainFrame.sysTrayIcon.Bind(
 			wx.EVT_MENU, self.onDisconnectFromTargetItem, self.disconnectFromTargetItem
 		)
+		# The controlled side's counterpart to the item above: disconnect the
+		# computers controlling this one, keeping this machine's own
+		# control-server connection.
+		# Translators: Menu item in NVDA Remote submenu to disconnect the computers currently controlling this one.
+		self.revokeControlItem: wx.MenuItem = self.Append(
+			wx.ID_ANY,
+			_("Disconnect controlling computers"),
+			_("End remote control of this computer, keeping the control-server connection"),
+		)
+		self.revokeControlItem.Enable(False)
+		gui.mainFrame.sysTrayIcon.Bind(
+			wx.EVT_MENU, self.onRevokeControlItem, self.revokeControlItem
+		)
 		# Translators: Menu item in NvDA Remote submenu to mute speech and sounds from the remote computer.
 		self.muteItem: wx.MenuItem = self.Append(
 			wx.ID_ANY,
@@ -149,6 +162,9 @@ class RemoteMenu(wx.Menu):
 		self.Remove(self.disconnectFromTargetItem.Id)
 		self.disconnectFromTargetItem.Destroy()
 		self.disconnectFromTargetItem = None
+		self.Remove(self.revokeControlItem.Id)
+		self.revokeControlItem.Destroy()
+		self.revokeControlItem = None
 		self.Remove(self.muteItem.Id)
 		self.muteItem.Destroy()
 		self.muteItem = None
@@ -186,6 +202,10 @@ class RemoteMenu(wx.Menu):
 	def onDisconnectFromTargetItem(self, evt: wx.CommandEvent) -> None:
 		evt.Skip()
 		self.client.disconnectAsMaster()
+
+	def onRevokeControlItem(self, evt: wx.CommandEvent) -> None:
+		evt.Skip()
+		self.client.revokeControl()
 
 	def onMuteItem(self, evt: wx.CommandEvent) -> None:
 		evt.Skip()
@@ -247,6 +267,10 @@ class RemoteMenu(wx.Menu):
 		# is the normal state, and sendSAS requires masterTransport to exist.
 		self.sendCtrlAltDelItem.Enable(self._masterConnected)
 		self.disconnectFromTargetItem.Enable(self._masterConnected)
+		# Being controlled happens on the control-server (slave) connection;
+		# whether anyone is actually controlling right now is checked (and
+		# announced) when the item is used, not tracked here.
+		self.revokeControlItem.Enable(self._slaveConnected)
 		# Picking a new target requires a control-server connection to ask
 		# through, and (for now - switching targets isn't supported yet)
 		# requires not already controlling one.

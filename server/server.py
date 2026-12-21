@@ -36,7 +36,7 @@ log.startLogging(sys.stdout)
 # despite carrying substantial features (whitelist/quarantine, admin API,
 # controller/observer model, add-on self-update push) - 1.0.0 marks that
 # first tagged/released baseline, not a "rewrite" or a reset of history.
-SERVER_VERSION = "1.4.0"
+SERVER_VERSION = "1.5.0"
 
 PING_INTERVAL = 10
 # How long a joined connection may go without sending anything at all -
@@ -78,6 +78,13 @@ LOG_REQUEST_TIMEOUT = 60.0
 # gesture itself is swallowed, never relayed as a real keystroke - see
 # Handler.lineReceived and Channel.toggle_controller. Plain F10 *from the controller*
 # is relayed normally, so it stays available as an ordinary remote keystroke.
+# How long a master that was told 'control_revoked' (see Channel.revoke_masters)
+# or 'mutual_control_refused' (see Handler.refuse_mutual_control) gets to close
+# its own connection deliberately before the server aborts it anyway. The
+# client only needs one wx.CallAfter round-trip for that; waiting at all
+# matters because an immediate server-side close would race the deliberate
+# one and could make the client's ConnectorThread start an auto-reconnect.
+REVOKE_GRACE_SECONDS = 3.0
 VK_F10 = 0x79
 VK_ALT_CODES = frozenset((0x12, 0xA4, 0xA5))  # VK_MENU, VK_LMENU, VK_RMENU
 
@@ -204,6 +211,14 @@ class Handler(LineReceiver):
 			if msg_type == 'log_upload':
 				self.do_log_upload(parsed)
 				return
+			if msg_type == 'revoke_control':
+				self.do_revoke_control(parsed)
+				return
+			if self.user.revoked:
+				# Revoked by the slave and about to be disconnected (see
+				# Channel.revoke_masters) - not even the F10 take-over
+				# gesture or a control_denied reply, just silence.
+				return
 			is_master = self.user.connection_type == 'master'
 			# While a diagnostic log request is pending on this channel, the
 			# F10/Alt+F10 take-over gesture is skipped too (falls through to
@@ -292,6 +307,20 @@ class Handler(LineReceiver):
 			user.held_alt_msg = None
 		channel.toggle_controller(user)
 		return True
+
+	def do_revoke_control(self, obj):
+		"""v1.5.0: the controlled machine (slave) ends remote control by
+		every master currently connected to its session. Only the channel's
+		slave may do this - a master (e.g. an observer) sending it is
+		ignored, otherwise any observer could kick the controller. Never
+		relayed: an unknown type reaching an old peer is an audible
+		error.wav on that client."""
+		channel = self.user.channel
+		if self.user.connection_type != 'slave' or channel is None:
+			log.msg(f"Ignoring revoke_control from non-slave connection {self.connection_id}")
+			return
+		count = channel.revoke_masters(REVOKE_GRACE_SECONDS)
+		log.msg(f"Slave connection {self.connection_id} revoked control in channel {channel.key}: {count} master(s)")
 
 	def do_ping(self, obj):
 		self.send(type='pong')
@@ -517,11 +546,15 @@ class Handler(LineReceiver):
 		if 'channel' not in obj or not obj['channel']:
 			self.send(type='error', error='invalid_parameters')
 			return
+		if self.refuse_mutual_control(obj):
+			return
 		self.user.join(
 			obj['channel'],
 			connection_type=obj.get('connection_type'),
 			client_version=obj.get('client_version'),
 			allow_beta_updates=obj.get('allow_beta_updates', False),
+			home_channel=obj.get('home_channel'),
+			capabilities=obj.get('capabilities'),
 		)
 		if self.user.allow_beta_updates:
 			# The connectionMade-time send_addon_update() ran before join,
@@ -531,6 +564,38 @@ class Handler(LineReceiver):
 			# docstring.
 			self.user.send_addon_update()
 		self.cleanup_timer.cancel()
+
+	def refuse_mutual_control(self, obj):
+		"""v1.5.0: refuses a master join from machine H to session T while T
+		is already controlling H. Two machines controlling each other make
+		every speech/tone/wave/braille output bounce between them forever
+		(each replays the other's output, and its own slave side forwards
+		what it just replayed) - observed live 2026-12-21 as MBs of relayed
+		traffic per minute, until the masters stopped answering pings and
+		the liveness watchdog dropped them. Clients from that fix on also
+		stop forwarding replayed output, which breaks the loop by itself;
+		this guard makes the situation explicit instead of letting a
+		second, confusing control direction come up silently.
+
+		Only possible for masters that report `home_channel` (their own
+		session name) on join - a source IP can't identify a machine, since
+		every machine behind the same NAT/VPS shares one. A join without it
+		(older client) is always let through. Returns True if refused."""
+		home = obj.get('home_channel')
+		target = obj.get('channel')
+		if obj.get('connection_type') != 'master' or not isinstance(home, str) or not home or home == target:
+			return False
+		home_channel = self.user.server_state.channels.get(home)
+		if home_channel is None or not home_channel.has_master_from(target):
+			return False
+		log.msg(f"Refusing master join of connection {self.connection_id} to {target!r}: {target!r} already controls {home!r}")
+		capabilities = obj.get('capabilities')
+		if isinstance(capabilities, list) and 'mutual_control_refused' in capabilities:
+			self.send(type='mutual_control_refused', key=target)
+			self.user.server_state.clock.callLater(REVOKE_GRACE_SECONDS, self.transport.abortConnection)
+		else:
+			self.transport.abortConnection()
+		return True
 
 	def do_protocol_version(self, obj):
 		if 'version' not in obj:
@@ -581,6 +646,20 @@ class User(object):
 		# rolling nightly build to this connection instead of the stable
 		# one. See ADDON_BETA_RELEASE_FILE below.
 		self.allow_beta_updates = False
+		# Self-reported on a master 'join' (v1.5.0, optional): the session
+		# name of the machine doing the controlling, i.e. that client's own
+		# slave channel. Only used for the mutual-control guard
+		# (Handler.refuse_mutual_control) - never relayed, same as
+		# client_version.
+		self.home_channel = None
+		# Self-reported on 'join' (v1.5.0, optional list): which new
+		# server->client message types this client understands, so the
+		# server never sends an older client a type it doesn't know (an
+		# audible error.wav on that client, see server/CLAUDE.md).
+		self.capabilities = frozenset()
+		# Set by Channel.revoke_masters once the slave ended remote control;
+		# everything this connection sends afterwards is dropped.
+		self.revoked = False
 		self.user_id = User.user_id + 1
 		User.user_id += 1
 		self.is_admin = False
@@ -641,13 +720,17 @@ class User(object):
 				pending.cancel_timeout()
 				channel.pending_log_request = None
 
-	def join(self, channel, connection_type, client_version=None, allow_beta_updates=False):
+	def join(self, channel, connection_type, client_version=None, allow_beta_updates=False,
+			home_channel=None, capabilities=None):
 		if self.channel:
 			self.send(type="error", error="already_joined")
 			return
 		self.connection_type = connection_type
 		self.client_version = client_version
 		self.allow_beta_updates = bool(allow_beta_updates)
+		self.home_channel = home_channel if isinstance(home_channel, str) else None
+		if isinstance(capabilities, list):
+			self.capabilities = frozenset(c for c in capabilities if isinstance(c, str))
 		self.channel = self.server_state.find_or_create_channel(channel)
 		self.channel.add_client(self)
 

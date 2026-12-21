@@ -91,6 +91,30 @@ class RemoteMessageType(Enum):
     log_access_response = "log_access_response"       # slave -> server: {granted: bool}
     log_upload = "log_upload"                         # slave -> server: {content: str, truncated: bool}
 
+    # Server v1.5.0. The controlled machine (slave) ends remote control by
+    # every master connected to its session - "disconnect the computers
+    # controlling me". Handled by the server itself, never relayed.
+    revoke_control = "revoke_control"                 # slave -> server: no payload
+    # server -> master, only to masters that listed it in their join's
+    # 'capabilities': the controlled machine ended remote control; close
+    # this connection deliberately (no auto-reconnect).
+    control_revoked = "control_revoked"               # no payload
+    # server -> master (same capability gating): join refused because the
+    # target is already controlling this machine (mutual control would make
+    # every output bounce between the two machines forever).
+    mutual_control_refused = "mutual_control_refused"  # {key: <target session>}
+
+
+# Sent as 'capabilities' on every join: the server->client message types
+# above that this client can handle (server >= 1.5.0 only ever sends them to
+# a client that listed them - see server.py's User.capabilities).
+CLIENT_CAPABILITIES = ("control_revoked", "mutual_control_refused")
+
+# First relay server version that handles revoke_control itself. Against an
+# older server the message would be relayed as-is to the masters, whose
+# clients don't know the type (audible error.wav) - so it's never sent there.
+REVOKE_CONTROL_MIN_SERVER_VERSION = (1, 5, 0)
+
 
 SERVER_PORT = 6837
 URL_PREFIX = 'nvdaremote://'

@@ -59,6 +59,14 @@ class GlobalPlugin(_GlobalPlugin):
 		self.client.disconnect()
 
 	@script(
+		# No default gesture - can be assigned under NVDA's Input Gestures.
+		# Translators: Documentation string for the script that disconnects the computers controlling this one.
+		description=_("Disconnects the computers that are currently controlling this computer")
+	)
+	def script_revoke_control(self, gesture):
+		self.client.revokeControl()
+
+	@script(
 		gesture="kb:alt+NVDA+pageUp", description=_("""Connect to a remote computer""")
 	)
 	def script_connect(self, gesture):

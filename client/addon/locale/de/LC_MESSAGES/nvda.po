@@ -324,3 +324,47 @@ msgstr "Ungültige URL"
 #, python-format
 msgid "Unable to parse url \"%s\""
 msgstr "URL \"%s\" kann nicht verarbeitet werden"
+
+#: menu.py
+msgid "Disconnect controlling computers"
+msgstr "Steuernde Computer trennen"
+
+#: menu.py
+msgid "End remote control of this computer, keeping the control-server connection"
+msgstr "Fernsteuerung dieses Computers beenden, die Verbindung zum Steuerungsserver bleibt bestehen"
+
+#: __init__.py
+msgid "Disconnects the computers that are currently controlling this computer"
+msgstr "Trennt die Computer, die diesen Computer gerade steuern"
+
+#: client.py
+msgid "The controlled computer has ended the remote control."
+msgstr "Der gesteuerte Computer hat die Fernsteuerung beendet."
+
+#: client.py
+msgid "{key} is currently controlling this computer, so this computer cannot control {key} at the same time. End that remote control session first."
+msgstr "{key} steuert gerade diesen Computer, deshalb kann dieser Computer {key} nicht gleichzeitig steuern. Beenden Sie zuerst diese Fernsteuerung."
+
+#: client.py
+msgid "The other computer"
+msgstr "Der andere Computer"
+
+#: client.py
+msgid "Remote control not possible"
+msgstr "Fernsteuerung nicht möglich"
+
+#: client.py
+msgid "Not connected to a control server."
+msgstr "Nicht mit einem Steuerungsserver verbunden."
+
+#: client.py
+msgid "This computer is not being controlled."
+msgstr "Dieser Computer wird gerade nicht gesteuert."
+
+#: client.py
+msgid "The relay server does not support this yet."
+msgstr "Der Relay-Server unterstützt das noch nicht."
+
+#: client.py
+msgid "Remote control of this computer ended."
+msgstr "Fernsteuerung dieses Computers beendet."

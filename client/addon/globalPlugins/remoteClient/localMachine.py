@@ -35,6 +35,7 @@ Note:
 import ctypes
 import logging
 import os
+import threading
 from typing import Any, Dict, List, Optional
 
 import api
@@ -119,7 +120,41 @@ class LocalMachine:
 		self.isMuted: bool = False
 		self.receivingBraille: bool = False
 		self._cachedSizes: Optional[List[int]] = None
+		# See isReplayingRemoteOutput.
+		self._replayState = threading.local()
 		braille.decide_enabled.register(self.handleDecideEnabled)
+
+	def isReplayingRemoteOutput(self) -> bool:
+		"""True while this thread is playing speech/tones/waves/braille that
+		came *from a remote machine* (see _replayRemote).
+
+		SlaveSession checks this before forwarding anything to its own
+		masters. Without it, a machine that is controlled (slave) and at the
+		same time controls another machine (master) - possible since v3.2's
+		"Control another computer" - forwards everything it replays from the
+		other machine straight back out. If that other machine is in turn
+		controlling this one, the same output bounces between the two
+		forever: observed live 2026-12-21 between 24NB031 and danijel3 as
+		megabytes of relayed traffic per minute, until the flooded master
+		connections stopped answering pings and the server dropped them
+		("remote control does nothing"). Replayed output is the other
+		machine's, not ours, so it's never ours to forward.
+
+		Thread-local, so genuine local output on another thread at the same
+		moment is never swallowed by mistake."""
+		return getattr(self._replayState, "depth", 0) > 0
+
+	def _replayRemote(self, func) -> None:
+		"""Runs func() marked as replaying remote output - every hook that
+		forwards output (the speech patch, decide_beep, decide_playWaveFile,
+		speechCanceled, pre_writeCells) fires synchronously inside it, on
+		this same thread, so they all see the mark."""
+		state = self._replayState
+		state.depth = getattr(state, "depth", 0) + 1
+		try:
+			func()
+		finally:
+			state.depth -= 1
 
 	def terminate(self) -> None:
 		"""Clean up resources when the local machine controller is terminated.
@@ -134,7 +169,7 @@ class LocalMachine:
 		if self.isMuted:
 			return
 		if os.path.exists(fileName):
-			nvwave.playWaveFile(fileName=fileName, asynchronous=True)
+			self._replayRemote(lambda: nvwave.playWaveFile(fileName=fileName, asynchronous=True))
 
 
 	def beep(self, hz: float, length: int, left: int = 50, right: int = 50) -> None:
@@ -151,7 +186,7 @@ class LocalMachine:
 		"""
 		if self.isMuted:
 			return
-		tones.beep(hz, length, left, right)
+		self._replayRemote(lambda: tones.beep(hz, length, left, right))
 
 	def cancelSpeech(self) -> None:
 		"""Cancel any ongoing speech on the local machine.
@@ -162,7 +197,7 @@ class LocalMachine:
 		"""
 		if self.isMuted:
 			return
-		wx.CallAfter(speech._manager.cancel)
+		wx.CallAfter(self._replayRemote, lambda: speech._manager.cancel())
 
 	def pauseSpeech(self, switch: bool) -> None:
 		"""Pause or resume speech on the local machine.
@@ -176,7 +211,7 @@ class LocalMachine:
 		"""
 		if self.isMuted:
 			return
-		wx.CallAfter(speech.pauseSpeech, switch)
+		wx.CallAfter(self._replayRemote, lambda: speech.pauseSpeech(switch))
 
 	def speak(
 			self,
@@ -202,7 +237,7 @@ class LocalMachine:
 		if self.isMuted or sequence is None:
 			return
 		setSpeechCancelledToFalse()
-		wx.CallAfter(speech._manager.speak, sequence, priority)
+		wx.CallAfter(self._replayRemote, lambda: speech._manager.speak(sequence, priority))
 
 
 	def display(self, cells: List[int]) -> None:
@@ -225,7 +260,7 @@ class LocalMachine:
 		"""
 		if self.receivingBraille and braille.handler.displaySize > 0 and len(cells) <= braille.handler.displaySize:
 			cells = cells + [0] * (braille.handler.displaySize - len(cells))
-			wx.CallAfter(braille.handler._writeCells, cells)
+			wx.CallAfter(self._replayRemote, lambda: braille.handler._writeCells(cells))
 
 	def brailleInput(self, **kwargs: Dict[str, Any]) -> None:
 		"""Process braille input gestures from a remote machine.

@@ -347,11 +347,12 @@ class SlaveSession(RemoteSession):
 	def registerCallbacks(self) -> None:
 		super().registerCallbacks()
 		self.transport.registerOutbound(
-			tones.decide_beep, RemoteMessageType.tone)
+			tones.decide_beep, RemoteMessageType.tone, filter=self._skipReplayedOutput)
 		self.transport.registerOutbound(
-			speechCanceled, RemoteMessageType.cancel)
+			speechCanceled, RemoteMessageType.cancel, filter=self._skipReplayedOutput)
 		self.transport.registerOutbound(
-			nvwave.decide_playWaveFile, RemoteMessageType.wave
+			nvwave.decide_playWaveFile, RemoteMessageType.wave,
+			filter=self._skipReplayedOutput,
 		)
 		braille.pre_writeCells.register(self.display)
 
@@ -360,6 +361,15 @@ class SlaveSession(RemoteSession):
 		self.transport.unregisterOutbound(RemoteMessageType.tone)
 		self.transport.unregisterOutbound(RemoteMessageType.cancel)
 		self.transport.unregisterOutbound(RemoteMessageType.wave)
+
+	def _skipReplayedOutput(self, *args: Any, **kwargs: Any) -> Optional[Dict[str, Any]]:
+		"""Outbound filter (see RemoteExtensionPoint): send the event as-is,
+		unless it is this machine replaying another machine's output - see
+		LocalMachine.isReplayingRemoteOutput for why that must never be
+		forwarded."""
+		if self.localMachine.isReplayingRemoteOutput():
+			return None
+		return kwargs
 
 	def handleClientConnected(self, client: Dict[str, Any]) -> None:
 		super().handleClientConnected(client)
@@ -476,8 +486,12 @@ class SlaveSession(RemoteSession):
 		"""Forward speech output to connected master instances.
 
 		Filters the speech sequence for supported commands and sends it
-		to master instances for speaking.
+		to master instances for speaking. Skipped for speech that is itself
+		a replay of another machine's speech (see
+		LocalMachine.isReplayingRemoteOutput).
 		"""
+		if self.localMachine.isReplayingRemoteOutput():
+			return
 		self.transport.send(RemoteMessageType.speak,
 							sequence=self._filterUnsupportedSpeechCommands(
 								speechSequence),
@@ -487,6 +501,8 @@ class SlaveSession(RemoteSession):
 	def pauseSpeech(self, switch: bool) -> None:
 		"""Toggle speech pause state on master instances.
 		"""
+		if self.localMachine.isReplayingRemoteOutput():
+			return
 		self.transport.send(type=RemoteMessageType.pause_speech, switch=switch)
 
 	def display(self, cells: List[int]) -> None:
@@ -495,6 +511,8 @@ class SlaveSession(RemoteSession):
 		Only sends braille data if there are connected masters with braille displays.
 		"""
 		# Only send braille data when there are controlling machines with a braille display
+		if self.localMachine.isReplayingRemoteOutput():
+			return
 		if self.hasBrailleMasters():
 			self.transport.send(type=RemoteMessageType.display, cells=cells)
 

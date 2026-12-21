@@ -14,6 +14,16 @@ LLKHF_INJECTED = 16
 LLKHF_UP = 128
 KF_EXTENDED = 0x0100
 LLKHF_EXTENDED = KF_EXTENDED >> 8
+# Stamped into dwExtraInfo by input.send_key on every keystroke it injects
+# on behalf of a remote machine ('NVRK'). keyboard_proc passes such events
+# straight through instead of offering them to the remote-forwarding
+# callbacks: otherwise a machine that is controlled and, with F11 on, also
+# controlling another machine would capture each replayed key and send it
+# on - back to the sender, if the two control each other. Only the low 32
+# bits are compared, since this struct's dwExtraInfo is declared as a DWORD
+# (the real field is a ULONG_PTR; on little-endian x64 the low half sits at
+# the same offset).
+REMOTE_INJECTED_MARKER = 0x4E56524B
 
 class KBDLLHOOKSTRUCT(Structure):
 	_fields_ = [
@@ -106,6 +116,8 @@ class KeyboardHook:
 		scan_code = kbd.scanCode
 		extended = bool(kbd.flags&LLKHF_EXTENDED)
 		pressed = not bool(kbd.flags&LLKHF_UP)
+		if kbd.flags & LLKHF_INJECTED and (kbd.dwExtraInfo & 0xFFFFFFFF) == REMOTE_INJECTED_MARKER:
+			return _user32.CallNextHookEx(0, code, wParam, lParam)
 		should_pass_on = True
 		for callback in self.callbacks:
 			try:

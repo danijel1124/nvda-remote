@@ -1063,3 +1063,130 @@ class RelayServerTestCase(unittest.TestCase):
 		_read(ts2)
 		self.send(master, type='speak', sequence=['hi'])
 		self.assertEqual(_types(_read(ts2)), ['speak'])
+
+	# --- slave-initiated revoke_control (v1.5.0) ---
+
+	def join_with(self, key, mode, **extra):
+		self.state.authorize_key(key)
+		protocol, transport = self.connect()
+		self.send(protocol, type='protocol_version', version=2)
+		self.send(protocol, type='join', channel=key, connection_type=mode, **extra)
+		_read(transport)
+		return protocol, transport
+
+	def test_revoke_control_tells_capable_masters_and_aborts_after_grace(self):
+		slave, ts = self.join('pcA', 'slave')
+		master, tm = self.join_with('pcA', 'master', capabilities=['control_revoked'])
+		_read(ts)
+		self.send(slave, type='revoke_control')
+		self.assertEqual(_types(_read(tm)), ['control_revoked'])
+		self.assertIsNone(self.user_channel_of(slave).controller)
+		self.assertTrue(tm.connected)
+		self.clock.advance(server_module.REVOKE_GRACE_SECONDS + 0.1)
+		self.assertFalse(tm.connected)
+
+	def test_revoke_control_is_never_relayed(self):
+		slave, ts = self.join('pcA', 'slave')
+		master, tm = self.join('pcA', 'master')
+		_read(ts)
+		self.send(slave, type='revoke_control')
+		self.assertNotIn('revoke_control', _types(_read(tm)))
+
+	def test_revoke_control_aborts_old_masters_immediately_without_unknown_type(self):
+		slave, ts = self.join('pcA', 'slave')
+		master, tm = self.join('pcA', 'master')  # no capabilities: old client
+		self.send(slave, type='revoke_control')
+		self.assertNotIn('control_revoked', _types(_read(tm)))
+		self.assertFalse(tm.connected)
+
+	def test_revoked_master_input_and_takeover_are_dropped_during_grace(self):
+		slave, ts = self.join('pcA', 'slave')
+		master, tm = self.join_with('pcA', 'master', capabilities=['control_revoked'])
+		_read(ts)
+		self.send(slave, type='revoke_control')
+		_read(tm)
+		self.tap_f10(master)
+		self.press_key(master, 0x41)
+		self.assertEqual(_read(ts), [])
+		self.assertEqual(_read(tm), [])
+		self.assertIsNone(self.user_channel_of(slave).controller)
+
+	def test_revoke_control_from_a_master_is_ignored(self):
+		slave, ts = self.join('pcA', 'slave')
+		master1, tm1 = self.join_with('pcA', 'master', capabilities=['control_revoked'])
+		master2, tm2 = self.join_with('pcA', 'master', capabilities=['control_revoked'])
+		_read(tm1)
+		self.send(master2, type='revoke_control')
+		self.assertNotIn('control_revoked', _types(_read(tm1)))
+		self.assertIs(self.user_channel_of(slave).controller, master1.user)
+		self.assertTrue(tm1.connected)
+
+	def test_revoke_does_not_affect_masters_joining_afterwards(self):
+		slave, ts = self.join('pcA', 'slave')
+		old, to = self.join_with('pcA', 'master', capabilities=['control_revoked'])
+		self.send(slave, type='revoke_control')
+		self.clock.advance(server_module.REVOKE_GRACE_SECONDS + 0.1)
+		new, tn = self.join_with('pcA', 'master', capabilities=['control_revoked'])
+		self.assertIs(self.user_channel_of(slave).controller, new.user)
+
+	# --- mutual-control guard (v1.5.0) ---
+
+	def test_mutual_control_is_refused_with_capability(self):
+		a_slave, tas = self.join('pcA', 'slave')
+		b_slave, tbs = self.join('pcB', 'slave')
+		# pcA controls pcB
+		a_master, tam = self.join_with('pcB', 'master', home_channel='pcA')
+		# now pcB tries to control pcA
+		self.state.authorize_key('pcA')
+		b_master, tbm = self.connect()
+		self.send(b_master, type='protocol_version', version=2)
+		self.send(
+			b_master, type='join', channel='pcA', connection_type='master',
+			home_channel='pcB', capabilities=['mutual_control_refused'],
+		)
+		msgs = _read(tbm)
+		self.assertEqual(_types(msgs), ['mutual_control_refused'])
+		self.assertEqual(msgs[0]['key'], 'pcA')
+		self.assertNotIn(b_master.user.user_id, self.state.channels['pcA'].clients)
+		self.clock.advance(server_module.REVOKE_GRACE_SECONDS + 0.1)
+		self.assertFalse(tbm.connected)
+
+	def test_mutual_control_without_capability_is_aborted_silently(self):
+		self.join('pcA', 'slave')
+		self.join('pcB', 'slave')
+		self.join_with('pcB', 'master', home_channel='pcA')
+		b_master, tbm = self.connect()
+		self.send(b_master, type='protocol_version', version=2)
+		self.send(b_master, type='join', channel='pcA', connection_type='master', home_channel='pcB')
+		self.assertEqual(_read(tbm), [])
+		self.assertFalse(tbm.connected)
+
+	def test_masters_without_home_channel_are_never_refused(self):
+		self.join('pcA', 'slave')
+		self.join('pcB', 'slave')
+		self.join('pcB', 'master')  # old client controlling pcB, home unknown
+		b_master, tbm = self.join_with('pcA', 'master', home_channel='pcB')
+		self.assertTrue(tbm.connected)
+		self.assertIs(self.state.channels['pcA'].controller, b_master.user)
+
+	def test_controlling_a_third_machine_is_not_refused(self):
+		self.join('pcA', 'slave')
+		self.join('pcB', 'slave')
+		self.join('pcC', 'slave')
+		self.join_with('pcB', 'master', home_channel='pcA')  # A controls B
+		c_master, tcm = self.join_with('pcA', 'master', home_channel='pcC')  # C controls A
+		self.assertIs(self.state.channels['pcA'].controller, c_master.user)
+
+	def test_mutual_control_allowed_again_after_revoke(self):
+		self.join('pcA', 'slave')
+		b_slave, tbs = self.join('pcB', 'slave')
+		self.join_with('pcB', 'master', home_channel='pcA', capabilities=['control_revoked'])
+		self.send(b_slave, type='revoke_control')
+		b_master, tbm = self.join_with('pcA', 'master', home_channel='pcB')
+		self.assertIs(self.state.channels['pcA'].controller, b_master.user)
+
+	def test_home_channel_and_capabilities_are_never_relayed(self):
+		slave, ts = self.join('pcA', 'slave')
+		master, tm = self.join_with('pcA', 'master', home_channel='pcB', capabilities=['control_revoked'])
+		joined = [m for m in _read(ts) if m['type'] == 'client_joined']
+		self.assertEqual(joined, [{'type': 'client_joined', 'client': {'id': master.user.user_id, 'connection_type': 'master'}}])

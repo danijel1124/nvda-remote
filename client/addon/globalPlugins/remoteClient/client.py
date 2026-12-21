@@ -26,7 +26,7 @@ from .alwaysCallAfter import alwaysCallAfter
 from .connection_info import ConnectionInfo, ConnectionMode
 from .localMachine import LocalMachine
 from .menu import RemoteMenu
-from .protocol import RemoteMessageType
+from .protocol import REVOKE_CONTROL_MIN_SERVER_VERSION, RemoteMessageType
 from .secureDesktop import SecureDesktopHandler
 from .session import MasterSession, SlaveSession
 from .settings_panel import RemoteSettingsPanel
@@ -46,6 +46,18 @@ from .socket_utils import addressToHostPort, hostPortToAddress
 # Type aliases
 KeyModifier = Tuple[int, bool]  # (vk_code, extended)
 Address = Tuple[str, int]  # (hostname, port)
+
+
+def _isServerVersionAtLeast(version: Optional[str], minimum: Tuple[int, ...]) -> bool:
+	"""Dotted-numeric compare of the relay server's self-reported version
+	(server_info, may be None if not received yet or a pre-1.1.0 server)."""
+	if not version:
+		return False
+	try:
+		parts = tuple(int(p) for p in str(version).split("."))
+	except ValueError:
+		return False
+	return parts >= minimum
 
 
 class RemoteClient(AdminClientMixin):
@@ -366,6 +378,12 @@ class RemoteClient(AdminClientMixin):
 		transport = RelayTransport.create(
 			connection_info=connectionInfo, serializer=serializer.JSONSerializer()
 		)
+		# Our own session name, for the server's mutual-control guard (see
+		# RelayTransport.homeChannel). Read off the slave transport, which
+		# exists (connecting or connected) whenever "Control another
+		# computer" is reachable at all.
+		if self.slaveTransport is not None:
+			transport.homeChannel = self.slaveTransport.channel
 		self.masterSession = MasterSession(
 			transport=transport, localMachine=self.localMachine
 		)
@@ -382,6 +400,10 @@ class RemoteClient(AdminClientMixin):
 		# either stack up duplicate handlers or rely on unclear dedupe
 		# semantics in NVDA's extension points.
 		self.register_admin_handlers(transport)
+		transport.registerInbound(RemoteMessageType.control_revoked, self.handle_control_revoked)
+		transport.registerInbound(
+			RemoteMessageType.mutual_control_refused, self.handle_mutual_control_refused
+		)
 		transport.reconnectorThread.start()
 		self.masterTransport = transport
 		self.menu.handleConnecting(connectionInfo.mode)
@@ -423,6 +445,63 @@ class RemoteClient(AdminClientMixin):
 		log.info("Master session disconnected")
 		# Translators: Presented when connection to a remote computer was interupted.
 		ui.message(_("Connection interrupted"))
+
+	@alwaysCallAfter
+	def handle_control_revoked(self):
+		"""The controlled machine ended remote control (its "Disconnect
+		controlling computers", server v1.5.0). Exactly what this machine's
+		own "Disconnect from controlled computer" does - a deliberate close,
+		so the ConnectorThread doesn't auto-reconnect; the server aborts the
+		connection itself a few seconds later if this never runs."""
+		if self.masterSession is None:
+			return
+		self.disconnectAsMaster()
+		# Translators: Presented when the controlled computer ended the remote control session.
+		ui.message(_("The controlled computer has ended the remote control."))
+
+	@alwaysCallAfter
+	def handle_mutual_control_refused(self, key=None):
+		"""The server refused this master connection because the target is
+		already controlling this machine - see server.py's
+		refuse_mutual_control. Closed deliberately, same as above, so it
+		doesn't turn into a refuse/reconnect loop."""
+		if self.masterSession is None:
+			return
+		self.disconnectAsMaster()
+		gui.messageBox(
+			# Translators: Shown when trying to control a computer that is currently controlling this one. {key} is that computer's name.
+			_(
+				"{key} is currently controlling this computer, so this computer cannot control {key} at the same time. "
+				"End that remote control session first."
+			).format(key=key or _("The other computer")),
+			# Translators: Title of the message shown when mutual remote control is refused.
+			_("Remote control not possible"),
+			wx.OK | wx.ICON_WARNING,
+		)
+
+	def revokeControl(self):
+		"""The controlled side's counterpart to "Disconnect from controlled
+		computer": asks the relay server to disconnect every computer that
+		is currently controlling (or listening to) this one. Server-side
+		enforcement - see server.py's do_revoke_control."""
+		if not self.isConnectedAsSlave():
+			# Translators: Presented when trying to end remote control while not connected to the control server.
+			ui.message(_("Not connected to a control server."))
+			return
+		session = self.slaveSession
+		if not session.masters:
+			# Translators: Presented when trying to end remote control while nobody controls this computer.
+			ui.message(_("This computer is not being controlled."))
+			return
+		if not _isServerVersionAtLeast(session.serverVersion, REVOKE_CONTROL_MIN_SERVER_VERSION):
+			# Against an older server, revoke_control would just be relayed to
+			# the masters, whose clients don't know the type.
+			# Translators: Presented when the relay server is too old to support ending remote control from the controlled computer.
+			ui.message(_("The relay server does not support this yet."))
+			return
+		self.slaveTransport.send(RemoteMessageType.revoke_control)
+		# Translators: Presented after asking the server to disconnect the computers controlling this one.
+		ui.message(_("Remote control of this computer ended."))
 
 	def connectAsSlave(self, connectionInfo: ConnectionInfo):
 		transport = RelayTransport.create(

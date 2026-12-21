@@ -381,6 +381,18 @@ class MenuStateMachineTests(unittest.TestCase):
 		self.assertFalse(m.controlAnotherComputerItem.enabled)
 		self.assertFalse(m.disconnectItem.enabled)
 
+	def test_revoke_control_item_follows_slave_connection_only(self):
+		m = self.remoteMenu
+		self.assertFalse(m.revokeControlItem.enabled)
+		m.handleConnecting(ConnectionMode.SLAVE)
+		m.handleConnected(ConnectionMode.SLAVE, True)
+		self.assertTrue(m.revokeControlItem.enabled)
+		m.handleConnecting(ConnectionMode.MASTER)
+		m.handleConnected(ConnectionMode.MASTER, True)
+		self.assertTrue(m.revokeControlItem.enabled)  # independent of controlling others
+		m.handleConnected(ConnectionMode.SLAVE, False)
+		self.assertFalse(m.revokeControlItem.enabled)
+
 	def test_terminate_does_not_raise(self):
 		"""terminate() touches twelve item references (including
 		serverInfoItem and the pre-existing adminItem/cleanupItem cleanup)

@@ -481,6 +481,45 @@ A pending request times out after `LOG_REQUEST_TIMEOUT` (60s, server-side) if no
 }
 ```
 
+### Ending Control From the Controlled Machine & Mutual-Control Guard
+
+Added in server v1.5.0 / the client release after 3.3.3. Both are new message types, gated so that no client ever receives a type it doesn't know (an unknown type is an audible `error.wav` on an older client): every client now lists the new server->client types it understands as `capabilities` on `join`, and the server only sends those types to a connection that listed them.
+
+Two new optional `join` fields (read via `obj.get()`, never relayed onward - same as `client_version`):
+- `home_channel` (string, master joins only): the joining machine's own session name, i.e. its slave channel.
+- `capabilities` (array of strings): currently `["control_revoked", "mutual_control_refused"]`.
+
+```json
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "revoke_control": {
+      "type": "object",
+      "description": "Slave to server: disconnect every master currently in this channel ('Disconnect controlling computers'). Handled by the server, never relayed; ignored if sent by a master. Each master is marked revoked (everything it sends is dropped from then on, including the F10 take-over gesture), the controller slot is cleared, masters with the 'control_revoked' capability are told so and their connection is aborted after REVOKE_GRACE_SECONDS (3s) if they haven't closed it themselves, masters without it are aborted immediately (and, being old clients, auto-reconnect). Clients only send this to a server >= 1.5.0 (known from server_info).",
+      "properties": { "type": { "const": "revoke_control" } },
+      "required": ["type"]
+    },
+    "control_revoked": {
+      "type": "object",
+      "description": "Server to master (capability-gated): the controlled machine ended remote control. The client closes the master connection deliberately - same as its own 'Disconnect from controlled computer' - so it doesn't auto-reconnect.",
+      "properties": { "type": { "const": "control_revoked" } },
+      "required": ["type"]
+    },
+    "mutual_control_refused": {
+      "type": "object",
+      "description": "Server to a joining master (capability-gated), instead of channel_joined: the target session is already controlling this master's own machine (its home_channel). The join is not performed; the client closes the connection deliberately, and the server aborts it after REVOKE_GRACE_SECONDS otherwise. A master join without the capability is aborted silently instead. Joins without home_channel (older clients) are never refused.",
+      "properties": {
+        "type": { "const": "mutual_control_refused" },
+        "key": { "type": "string", "description": "The target session name." }
+      },
+      "required": ["type"]
+    }
+  }
+}
+```
+
+Why the guard exists: with two machines controlling each other, each replays the other's speech/tones/waves/braille and - before the accompanying client fix - its slave side forwarded what it had just replayed, so every output bounced between the two forever. The client fix alone breaks that loop (replayed remote output is never forwarded, see `LocalMachine.isReplayingRemoteOutput`; keys injected on behalf of a remote machine are marked in `dwExtraInfo` and never re-captured by the keyboard hook); the server guard additionally prevents the confusing two-way topology itself.
+
 ## Security Considerations
 
 - All connections are encrypted using SSL/TLS.

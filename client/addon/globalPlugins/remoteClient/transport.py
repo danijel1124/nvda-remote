@@ -37,7 +37,7 @@ from extensionPoints import Action, HandlerRegistrar
 
 from . import configuration
 from .connection_info import ConnectionInfo
-from .protocol import PROTOCOL_VERSION, RemoteMessageType
+from .protocol import CLIENT_CAPABILITIES, PROTOCOL_VERSION, RemoteMessageType
 from .serializer import Serializer
 from .socket_utils import hostPortToAddress
 
@@ -58,7 +58,10 @@ class RemoteExtensionPoint:
 		transport: The transport instance (set on registration)
 		
 	The filter function, if provided, should take (*args, **kwargs) and return
-	a new kwargs dict to be sent in the message.
+	a new kwargs dict to be sent in the message - or None to send nothing at
+	all for this event (used by SlaveSession to skip output that is itself a
+	replay of a remote machine's output, see
+	LocalMachine.isReplayingRemoteOutput).
 	"""
 	extensionPoint: HandlerRegistrar
 	messageType: RemoteMessageType  
@@ -74,6 +77,8 @@ class RemoteExtensionPoint:
 		if self.filter:
 			# Filter should transform args/kwargs into just the kwargs needed for the message
 			kwargs = self.filter(*args, **kwargs)
+			if kwargs is None:
+				return True
 		if self.transport:
 			self.transport.send(self.messageType, **kwargs)
 		return True
@@ -626,6 +631,12 @@ class RelayTransport(TCPTransport):
 		self.channel = channel
 		self.connectionType = connectionType
 		self.protocol_version = protocol_version
+		# Master connections only: this machine's own session name (its
+		# slave channel), set by RemoteClient.connectAsMaster. Sent on join
+		# as home_channel so the server can refuse mutual control (two
+		# machines controlling each other) - see server.py's
+		# refuse_mutual_control.
+		self.homeChannel: Optional[str] = None
 		self.transportConnected.register(self.onConnected)
 
 	@classmethod
@@ -674,6 +685,13 @@ class RelayTransport(TCPTransport):
 				# rolling nightly build to this connection instead of the
 				# stable one; never relayed onward to other clients.
 				allow_beta_updates=configuration.get_config()["addon_update"]["allow_beta_updates"],
+				# Server >= 1.5.0 reads both via obj.get(), never relays them;
+				# an older server ignores them. capabilities lists the new
+				# server->client message types this client can handle, so
+				# the server never sends one to a client that would hit
+				# "invalid type" (log.error -> audible error.wav).
+				home_channel=self.homeChannel,
+				capabilities=list(CLIENT_CAPABILITIES),
 			)
 		else:
 			self.send(RemoteMessageType.generate_key)

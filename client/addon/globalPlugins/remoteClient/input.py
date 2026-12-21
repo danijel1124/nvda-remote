@@ -9,6 +9,8 @@ import globalPluginHandler
 import scriptHandler
 import vision
 
+from .keyboard_hook import REMOTE_INJECTED_MARKER
+
 INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
 INPUT_HARDWARE = 2
@@ -136,5 +138,8 @@ def send_key(vk=None, scan=None, extended=False, pressed=True):
 		i.union.ki.dwFlags |= KEYEVENTF_KEYUP 
 	if extended:
 		i.union.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY
+	# Lets keyboard_hook.py recognize (and not re-forward) keys injected here
+	# on behalf of a remote machine - see REMOTE_INJECTED_MARKER there.
+	i.union.ki.dwExtraInfo = ctypes.cast(ctypes.c_void_p(REMOTE_INJECTED_MARKER), POINTER(c_ulong))
 	i.type = INPUT_KEYBOARD
 	ctypes.windll.user32.SendInput(1, ctypes.byref(i), ctypes.sizeof(INPUT))

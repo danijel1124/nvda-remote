@@ -292,6 +292,54 @@ class Channel(object):
 
 	# --- Control handoff (take-over/release, observer mode) ---
 
+	def revoke_masters(self, grace_seconds):
+		"""The slave asked to end remote control of its machine (v1.5.0,
+		`revoke_control`) - the slave-side equivalent of a master's own
+		"Disconnect from controlled computer".
+
+		Every master currently in the channel is marked `revoked` (from now
+		on Handler.lineReceived drops everything it sends, including the F10
+		take-over gesture, so nobody can grab control back during the grace
+		period below) and the controller slot is cleared. A master that
+		announced the 'control_revoked' capability on join is told so and
+		closes its own connection deliberately - a server-side abort alone
+		would be undone within seconds by the client's ConnectorThread
+		auto-reconnect. The abort after `grace_seconds` is only the backstop
+		for a master that doesn't close by then. A master too old to know
+		'control_revoked' must not be sent it (an unknown type is an audible
+		error.wav on that client) - it's aborted right away instead, and
+		will auto-reconnect: there's no way to stop an old client from
+		doing that short of a rejoin ban, which was deliberately left out
+		(this is a disconnect, not a block).
+
+		Returns the number of masters revoked."""
+		masters = [c for c in self.clients.values() if c.connection_type == 'master' and not c.revoked]
+		if self.controller is not None and self.controller in masters:
+			self.controller = None
+		clock = getattr(self.server_state, 'clock', reactor)
+		for master in masters:
+			master.revoked = True
+			if 'control_revoked' in master.capabilities:
+				master.send(type='control_revoked')
+				clock.callLater(grace_seconds, self._abort_if_still_here, master)
+			else:
+				master.protocol.transport.abortConnection()
+		self.update_control_free_loop()
+		return len(masters)
+
+	def _abort_if_still_here(self, client):
+		if self.clients.get(client.user_id) is client:
+			client.protocol.transport.abortConnection()
+
+	def has_master_from(self, home_channel):
+		"""True if a (not revoked) master connection that reported
+		`home_channel` as its own session is currently in this channel -
+		i.e. the machine `home_channel` is controlling this one."""
+		return any(
+			c.connection_type == 'master' and not c.revoked and c.home_channel == home_channel
+			for c in self.clients.values()
+		)
+
 	def toggle_controller(self, user):
 		"""Handle a non-relayed F10 `key` press from a master: take control if the
 		channel currently has none, release it if this user is the controller,
@@ -320,8 +368,10 @@ class Channel(object):
 		self.send_to_clients({'type': 'control_changed', 'controller': controller_id}, only_masters=True)
 
 	def has_listening_masters(self):
+		# Revoked masters are on their way out (see revoke_masters) - they
+		# must not keep the "nobody controls, press F10" reminder alive.
 		return any(
-			c.connection_type == 'master' and c is not self.controller
+			c.connection_type == 'master' and c is not self.controller and not c.revoked
 			for c in self.clients.values()
 		)
 
