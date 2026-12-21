@@ -39,7 +39,7 @@ echo "Built $ASSET"
 # The installed client reports (and update-gates on) the manifest's version,
 # not the file name - a stale manifest.ini once shipped a nightly that called
 # itself 3.3.3 (2026-12-21). Never publish such a build.
-if ! unzip -p "$ASSET" manifest.ini | grep -qx "version = $BUILD_ID"; then
+if ! unzip -p "$ASSET" manifest.ini | tr -d '\r' | grep -qx "version = $BUILD_ID"; then
 	echo "ERROR: manifest.ini inside $ASSET does not say version = $BUILD_ID - not publishing." >&2
 	exit 1
 fi
