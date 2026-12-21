@@ -483,7 +483,7 @@ A pending request times out after `LOG_REQUEST_TIMEOUT` (60s, server-side) if no
 
 ### Ending Control From the Controlled Machine & Mutual-Control Guard
 
-Added in server v1.5.0 / the client release after 3.3.3. Both are new message types, gated so that no client ever receives a type it doesn't know (an unknown type is an audible `error.wav` on an older client): every client now lists the new server->client types it understands as `capabilities` on `join`, and the server only sends those types to a connection that listed them.
+Added in server v1.5.0 / client v3.3.4. Both are new message types, gated so that no client ever receives a type it doesn't know (an unknown type is an audible `error.wav` on an older client): every client now lists the new server->client types it understands as `capabilities` on `join`, and the server only sends those types to a connection that listed them.
 
 Two new optional `join` fields (read via `obj.get()`, never relayed onward - same as `client_version`):
 - `home_channel` (string, master joins only): the joining machine's own session name, i.e. its slave channel.
