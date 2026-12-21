@@ -254,7 +254,7 @@ for dir in langDirs:
 	translatedManifest = env.NVDATranslatedManifest(
 		dir.File("manifest.ini"), [moFile, os.path.join("manifest-translated.ini.tpl")]
 	)
-	env.Depends(translatedManifest, ["buildVars.py"])
+	env.Depends(translatedManifest, ["buildVars.py", env.Value(repr(sorted(buildVars.addon_info.items())))])
 	env.Depends(addon, [translatedManifest, moFile])
 
 pythonFiles = expandGlobs(buildVars.pythonSources)
@@ -292,7 +292,11 @@ env.Depends(mergePot, i18nFiles)
 # Generate Manifest path
 manifest = env.NVDAManifest(os.path.join("addon", "manifest.ini"), os.path.join("manifest.ini.tpl"))
 # Ensure manifest is rebuilt if buildVars is updated.
-env.Depends(manifest, "buildVars.py")
+# addon_info can change without buildVars.py changing (make_nightly.sh sets the
+# version via the NIGHTLY_VERSION env var), so depend on its actual content too -
+# otherwise scons reuses a manifest.ini from an earlier build and a nightly ships
+# with the stable version string inside (happened 2026-12-21).
+env.Depends(manifest, ["buildVars.py", env.Value(repr(sorted(buildVars.addon_info.items())))])
 
 env.Depends(addon, manifest)
 # url_handler = env.Program('addon/globalPlugins/remoteClient/url_handler.cpp', CCFLAGS='/EHsc', LIBS=['advapi32', 'shell32', 'user32'])
