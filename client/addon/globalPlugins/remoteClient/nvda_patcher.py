@@ -1,4 +1,4 @@
-from typing import Any, Optional, Union
+from typing import Any, Callable, Optional, Union
 
 import braille
 import brailleInput
@@ -39,6 +39,15 @@ class NVDASlavePatcher(NVDAPatcher):
 		super().__init__()
 		self.origSpeak: Optional[Any] = None
 		self.orig_pauseSpeech: Optional[Any] = None
+		# Set by SlaveSession to LocalMachine.isReplayingRemoteOutput. Must be
+		# evaluated *here*, synchronously inside the patched call: the
+		# callbacks below are dispatched via wx.CallAfter (CallbackManager),
+		# so by the time SlaveSession.speak runs, the replay mark set around
+		# this call is long gone. Checking only there let replayed remote
+		# speech through - measured 2026-12-21 at ~550 speak messages/s
+		# between two machines controlling each other, with the first
+		# version of the echo fix in place.
+		self.isReplayingRemote: Optional[Callable[[], bool]] = None
 
 	def patchSpeech(self) -> None:
 		if self.origSpeak  is not None:
@@ -62,12 +71,17 @@ class NVDASlavePatcher(NVDAPatcher):
 	def unregister(self):
 		self.unpatchSpeech()
 
+	def _replaying(self) -> bool:
+		return bool(self.isReplayingRemote and self.isReplayingRemote())
+
 	def speak(self, speechSequence: Any, priority: Any) -> None:
-		self.callCallbacks('speak', speechSequence=speechSequence, priority=priority)
+		if not self._replaying():
+			self.callCallbacks('speak', speechSequence=speechSequence, priority=priority)
 		self.origSpeak(speechSequence, priority)
-		
+
 	def pauseSpeech(self, switch: bool) -> None:
-		self.callCallbacks('pause_speech', switch=switch)
+		if not self._replaying():
+			self.callCallbacks('pause_speech', switch=switch)
 		self.orig_pauseSpeech(switch)
 		
 class NVDAMasterPatcher(NVDAPatcher):

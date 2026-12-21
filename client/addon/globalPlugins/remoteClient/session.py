@@ -325,6 +325,10 @@ class SlaveSession(RemoteSession):
 		# _resetControlState had before it was fixed to register on both.
 		self.transport.transportDisconnected.register(self.handleTransportDisconnected)
 		self.patcher = nvda_patcher.NVDASlavePatcher()
+		# Decided synchronously inside the patched speak/pauseSpeech - see
+		# NVDASlavePatcher.isReplayingRemote for why the checks in this
+		# class's own speak/pauseSpeech below are too late on their own.
+		self.patcher.isReplayingRemote = self.localMachine.isReplayingRemoteOutput
 		self.transport.registerInbound(
 			RemoteMessageType.channel_joined, self.handleChannelJoined
 		)
